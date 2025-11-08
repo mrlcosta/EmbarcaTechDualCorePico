@@ -21,6 +21,14 @@
 #include "aht20.h"                  // Biblioteca para o sensor AHT20 (Temperatura e Umidade)
 #include "bmp280.h"                 // Biblioteca para o sensor BMP280 (Pressão e Temperatura)
 
+#include "pico/time.h"
+#include "mbedtls/platform_time.h"
+
+mbedtls_ms_time_t mbedtls_ms_time(void)
+{
+    return to_ms_since_boot(get_absolute_time());
+}
+
 //-------------------------------------------Definições-------------------------------------------
 #define WIFI_SSID ""                            // Nome da rede Wi-Fi
 #define WIFI_PASS ""                            // Senha da rede Wi-Fi
@@ -92,7 +100,8 @@ struct http_state                               // Struct para manter o estado d
 
 //---------------------------------------------Protótipos---------------------------------------------
 
-// Função de configuração inicial
+void core1_entry(void);
+
 void setup(void);
 
 // Função de interrupção para lidar com os botões
@@ -114,6 +123,38 @@ static err_t connection_callback(void *arg, struct tcp_pcb *newpcb, err_t err);
 static void start_http_server(void);
 
 //-----------------------------------------------Tasks------------------------------------------------
+
+void core1_entry(void)
+{
+    printf("Core 1: Inicializado e aguardando dados...\n");
+    
+    while (true)
+    {
+        uint32_t temp_bmp_raw = multicore_fifo_pop_blocking();
+        int32_t temperature_bmp = *((int32_t*)&temp_bmp_raw);
+        
+        uint32_t alt_low = multicore_fifo_pop_blocking();
+        uint32_t alt_high = multicore_fifo_pop_blocking();
+        uint64_t alt_raw = ((uint64_t)alt_high << 32) | alt_low;
+        double altitude = *((double*)&alt_raw);
+        
+        uint32_t temp_aht_raw = multicore_fifo_pop_blocking();
+        float temperature_aht = *((float*)&temp_aht_raw);
+        
+        uint32_t hum_raw = multicore_fifo_pop_blocking();
+        float humidity = *((float*)&hum_raw);
+        
+        printf("Core 1: Temperatura BMP: %.2f C\n", temperature_bmp / 100.0);
+        printf("Core 1: Altitude: %.2f m\n", altitude);
+        printf("Core 1: Temperatura AHT: %.2f C\n", temperature_aht);
+        printf("Core 1: Umidade: %.2f %%\n", humidity);
+        printf("Core 1: Dados recebidos com sucesso!\n\n");
+        
+        gpio_put(LED_BLUE, !gpio_get(LED_BLUE));
+        
+        sleep_ms(100);
+    }
+}
 
 // Task de polling para manter a conexão Wi-Fi ativa
 void vPollingTask(void *pvParameters)
@@ -159,10 +200,15 @@ void vLeituraSensoresTask(void *pvParameters)
             printf("Core 0: Erro na leitura do AHT10!\n\n\n");
         }
 
-        multicore_fifo_push_blocking(&temperature, sizeof(temperature));            // Envia temperatura do BMP280 para o outro núcleo
-        multicore_fifo_push_blocking(&altitude, sizeof(altitude));                  // Envia altitude para o outro núcleo
-        multicore_fifo_push_blocking(&data.temperature, sizeof(data.temperature));  // Envia temperatura para o outro núcleo
-        multicore_fifo_push_blocking(&data.humidity, sizeof(data.humidity));        // Envia umidade para o outro núcleo
+        multicore_fifo_push_blocking(*((uint32_t*)&temperature));
+        
+        uint64_t alt_raw = *((uint64_t*)&altitude);
+        multicore_fifo_push_blocking((uint32_t)(alt_raw & 0xFFFFFFFF));
+        multicore_fifo_push_blocking((uint32_t)(alt_raw >> 32));
+        
+        multicore_fifo_push_blocking(*((uint32_t*)&data.temperature));
+        multicore_fifo_push_blocking(*((uint32_t*)&data.humidity));
+        
         printf("Core 0: Dados enviados para o núcleo 1\n");
 
         sprintf(str_tmp1, "%.1fC", temperature / 100.0);    // Variável para armazenar a temperatura do BMP280
@@ -206,12 +252,8 @@ int main()
 
     start_http_server();            // Inicia o servidor HTTP
 
-    // Inicia o segundo núcleo para lidar com a leitura dos sensores
-    // Inserir o nome da função que será executada no segundo núcleo no parenteses abaixo
-    // Utilizar a FIFO para comunicação entre os núcleos (Task dos sensores)
-    //multicore_launch_core1();
+    multicore_launch_core1(core1_entry);
 
-    // Tasks
     xTaskCreate(vPollingTask, "Polling Task", 256, NULL, 1, NULL);
     xTaskCreate(vLeituraSensoresTask, "Leitura Sensores Task", 256, NULL, 1, NULL);
 
